@@ -32,6 +32,9 @@ DATA_DIR=./data PORT=8000 python3 -I app/server.py
 | GET  | `/volumes` | 列出所有卷及封卷/活动状态 |
 | GET  | `/volumes/{volume_id}` | 查询单卷元数据 |
 | GET  | `/volumes/{volume_id}/records` | 取该卷 CSV（内容与盘上文件一致） |
+| POST | `/corrections` | 偏置订正：闭区间内该炉已确认温度加偏置（幂等） |
+| GET  | `/corrections/{correction_id}` | 查询订正单（修改条数、涉及卷、逐笔原值/新值） |
+| GET  | `/corrections` | 列出全部订正单 |
 | GET  | `/health` | 健康检查、当前活动卷、下一个记录号 |
 
 ### 1. 写炉温记录
@@ -82,11 +85,48 @@ record_no,furnace_id,sampled_at,temperature
 1,F-01,2026-12-09T08:00:00+00:00,850.5
 ```
 
+
+### 5. 偏置订正（交接前修正）
+
+```bash
+curl -s -X POST localhost:8000/corrections \
+  -H 'Content-Type: application/json' \
+  -d '{"correction_id":"CO-2001","furnace_id":"F-01",
+       "from_record_no":27,"to_record_no":31,"bias":-2.5}'
+# {"correction_id":"CO-2001","modified_count":5,
+#  "volume_ids":["vol-000002","vol-000003"],"status":"applied", ...}
+```
+
+- `from_record_no`..`to_record_no` 是**闭区间**，只订正该炉（`furnace_id`）的记录；
+  `bias` 可正可负，按十进制精确相加（不引入浮点误差）。
+- 返回 `modified_count`（修改条数）与 `volume_ids`（涉及卷号）；`GET
+  /corrections/{id}` 还可查到逐卷、逐笔的 `original_temperature` 与
+  `new_temperature`。
+- **同单号同参数重发**返回原结果（HTTP 200），不会重复累加；**同单号换参数**
+  返回 409。
+- **整单拒绝、各卷不变**的情形（HTTP 409）：
+  - 区间越过当前最大已确认记录号（取在场各卷最大号与交接台账分界号的较大者）；
+  - 区间触及任一交接单号段，而其旧卷目录已移走（无论该单是否已 ack）；
+  - 区间触及任一**已 ack** 交接单的号段——该卷 `records.csv` 已定稿，永不再改写；
+  - 区间内该炉没有任何可订正的已确认温度（如区间记录全属别的炉）。
+- 同卷订正与 ack 并发时两者串行：**ack 一旦成功，盘上 CSV 即定稿**，此后针对
+  该卷号段的订正会被拒绝；ack 之前已成功的订正一定已写进定稿文件。
+- 订正期间新采样与封卷照常进行（同一队列串行，不丢不重）。
+
+### 6. 订正的崩溃安全
+
+订正先以**绝对新温度**写进 `corrections.jsonl`（含每笔目标行的原值），再逐卷
+整文件 `tmp + rename` 原子替换。强停可能停在"只改了一部分卷"，重启时对未标记
+`correction_committed` 的订正按绝对值重放：同一单在所涉各卷要么全未生效、
+要么恰好生效一次，绝不会叠加两次；重写时按"换行即提交"丢弃撕裂尾行，
+读取任何一卷都不会看到残缺行。已提交的订正其结果也会出现在查单结果里。
+
 ## 数据卷布局
 
 ```
 /data
 ├── handovers.jsonl                 # 全局 append-only 交接台账（fsync）
+├── corrections.jsonl               # 全局 append-only 订正台账（fsync）
 └── volumes/
     ├── vol-000001/
     │   ├── records.csv             # 该卷全部已确认记录，质检直接读
@@ -108,6 +148,9 @@ record_no,furnace_id,sampled_at,temperature
 4. **发号不依赖旧卷在场**：重启后 `下一号 = max(各卷CSV最大记录号, 台账分界号) + 1`。
    取走封好的旧卷目录再重启，新卷照常续写、发号不回退、不重号。
 5. **元数据原子替换**：`volume.json`、回执文件均以 `tmp + rename + 目录 fsync` 落盘。
+6. **订正绝对值重放**：`corrections.jsonl` 记录每笔目标行的原值与偏置，落卷时按
+   原值 + 偏置算出绝对新温度并整卷原子替换；重启对未完成的订正重放，跨卷订正
+   不会出现"只改了一半"的半成品，也不会重复叠加。
 
 ## 测试
 
@@ -120,6 +163,9 @@ record_no,furnace_id,sampled_at,temperature
 - 成功回执与卷上回执文件
 - 取走旧卷目录后重启，新卷续写发号不回退
 - 20 并发发号不重不漏、参数校验与 404
+- 跨卷偏置订正：修改条数/涉及卷、同号同参幂等、同号换参 409、整单拒绝各卷不变
+- 订正落盘途中强停 → 重启只生效一次、撕裂行丢弃、新采样照常
+- 订正与 ack 并发：ack 定稿后不可再改写、CSV 无残缺行
 
 ```bash
 python3 -I tests/test_e2e.py
